@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import io
 import json
 import pathlib
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -51,6 +56,12 @@ class PgsoCliTests(unittest.TestCase):
         self.assertEqual("bun", arguments.bun)
         self.assertEqual("hyperfine", arguments.hyperfine)
 
+    def test_the_time_limit_is_some_seconds(self) -> None:
+        # The deep review of #4503 (follow-up 2): NaN and infinity passed.
+        for limit in ("0", "-1", "nan", "inf"):
+            with self.subTest(limit=limit), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parse_args([*self.required_arguments(), "--timeout-seconds", limit])
+
     def test_every_mutating_command_requires_toolchain_and_output(self) -> None:
         for command in ("build", "train", "all"):
             with self.subTest(command=command):
@@ -64,6 +75,37 @@ class PgsoCliTests(unittest.TestCase):
         self.assertEqual("x86_64-linux", arguments.target)
         self.assertEqual("stable", arguments.update_channel)
         self.assertEqual("zig", arguments.zig)
+        self.assertIsNone(arguments.shard)
+        sharded = parse_args(
+            [*self.required_arguments("unit-tests"), "--target", "aarch64-linux", "--shard", "2/3"]
+        )
+        self.assertEqual((2, 3), sharded.shard)
+        for bad in ("0/3", "4/3", "bad"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                parse_args(
+                    [*self.required_arguments("unit-tests"), "--target", "aarch64-linux", "--shard", bad]
+                )
+        for huge_shard in ("1/" + "9" * 5000, "1/" + "9" * 4300, "1/" + "9" * 4300 + "a"):
+            cli = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "scripts.pgso",
+                    *self.required_arguments("unit-tests"),
+                    "--target",
+                    "aarch64-linux",
+                    "--shard",
+                    huge_shard,
+                ],
+                cwd=pathlib.Path(__file__).resolve().parents[3],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(2, cli.returncode, cli.stdout + cli.stderr)
+            self.assertNotIn("Traceback", cli.stderr)
+            self.assertIn("invalid --shard", cli.stderr)
+            self.assertLess(len(cli.stderr), 512)
         for target in (None, "aarch64-macos"):
             with self.subTest(target=target), self.assertRaises(SystemExit):
                 parse_args([*self.required_arguments("unit-tests"), *(("--target", target) if target else ())])
@@ -115,6 +157,16 @@ class PgsoCliTests(unittest.TestCase):
         self.assertTrue(payload["eligible"])
         self.assertEqual("passed", payload["status"])
 
+    def test_read_only_reporting_refuses_a_manifest_that_is_not_utf_8(self) -> None:
+        # The gate of #4661: UnicodeDecodeError was not caught, so `report`
+        # ended in a traceback.
+        output = self.root / "output"
+        output.mkdir()
+        (output / "manifest.json").write_bytes(b"\xff{}")
+
+        with self.assertRaisesRegex(PgsoError, "could not read PGSO manifest: "):
+            load_read_only_manifest(output)
+
     def test_read_only_reporting_rejects_failed_or_incomplete_evidence(self) -> None:
         output = self.root / "output"
         output.mkdir()
@@ -165,7 +217,11 @@ class PgsoCliTests(unittest.TestCase):
         self.assertEqual("validate", payload["stage"])
         self.assertFalse(payload["eligible"])
 
-    def test_all_command_supplies_hyperfine_to_heavy_measurement(self) -> None:
+    def run_all_command(self, around=contextlib.nullcontext):
+        """Runs the `all` command with every build step faked, inside
+        `around()`. Returns the arguments, the manifest, the arguments the
+        heavy measurement got, and the hyperfine it was given."""
+
         @dataclasses.dataclass(frozen=True)
         class ToolchainInfo:
             host_arch: str = "arm64"
@@ -211,9 +267,19 @@ class PgsoCliTests(unittest.TestCase):
             output.write_bytes(b"profile")
             return 0
 
-        def write_profile_use_ir(_toolchain, paths, _sha, *, no_outline_functions):
-            # macOS has no startup exemption, so nothing is kept out of outlining.
+        def write_profile_use_ir(
+            _toolchain,
+            paths,
+            _sha,
+            *,
+            opt_size_functions,
+            no_outline_functions,
+            no_merge_functions=None,
+        ):
+            # macOS has no startup exemption, so nothing gets optsize or is kept out of outlining.
+            self.assertIsNone(opt_size_functions)
             self.assertIsNone(no_outline_functions)
+            self.assertIsNone(no_merge_functions)
             paths.profile_use_ir.write_text("ir\n", encoding="utf-8")
 
         def link_candidate(_toolchain, paths):
@@ -239,7 +305,7 @@ class PgsoCliTests(unittest.TestCase):
             load_corpus=mock.Mock(return_value=corpus),
             _git_output=mock.Mock(side_effect=["a" * 40, ""]),
             build_control=mock.Mock(return_value=control),
-            sha256_file=mock.Mock(return_value="s" * 64),
+            read_sha256=mock.Mock(return_value="s" * 64),
             emit_bitcode=mock.Mock(return_value="b" * 64),
             build_instrumented=mock.Mock(return_value=()),
             merge_profile_batch=mock.Mock(side_effect=merge_profile),
@@ -261,8 +327,42 @@ class PgsoCliTests(unittest.TestCase):
             return_value={"minimum_macos": "15.0"},
         ):
             mocks["Toolchain"].discover.return_value = toolchain
-            manifest_path = run_command(arguments)
+            with around():
+                manifest_path = run_command(arguments)
+        return arguments, manifest_path, heavy_kwargs, hyperfine
 
+    def test_the_all_command_names_a_record_it_cannot_read(self) -> None:
+        # The deep review of #4965: the control binary and merged profile
+        # records were a bare sha256_file and stat(), and the profile-use IR
+        # and candidate layout a bare read_text, each a raw OSError.
+        from scripts.pgso.tests.test_unreadable_paths import denied
+
+        layout = PipelinePaths.create(self.root / "layout")
+        output = (self.root / "output").resolve()
+
+        def under_output(path: pathlib.Path) -> pathlib.Path:
+            return output / path.relative_to(layout.root)
+
+        control = self.root / "control"
+        merged = under_output(layout.merged_profile)
+        ir = under_output(layout.profile_use_ir)
+        linker = under_output(layout.logs / "candidate-layout.json")
+        for what, method, path in (
+            ("control binary", "stat", control),
+            ("merged profile", "stat", merged),
+            ("production profile-use IR", "read_text", ir),
+            ("candidate layout", "read_text", linker),
+        ):
+            with self.subTest(what=what):
+                shutil.rmtree(output, ignore_errors=True)
+                with self.assertRaises(PgsoError) as raised:
+                    self.run_all_command(lambda: denied(method, path))
+                self.assertEqual(f"could not read {what}: {path}: Permission denied", str(raised.exception))
+                payload = json.loads((output / "manifest.json").read_text())
+                self.assertEqual("failed", payload["status"])
+
+    def test_all_command_supplies_hyperfine_to_heavy_measurement(self) -> None:
+        arguments, manifest_path, heavy_kwargs, hyperfine = self.run_all_command()
         self.assertEqual(
             (arguments.output_dir / "manifest.json").resolve(),
             manifest_path.resolve(),
